@@ -1,6 +1,10 @@
 import * as admin from "firebase-admin";
 import * as fs from "fs";
 import * as path from "path";
+import * as dotenv from "dotenv";
+
+// Load environment variables immediately to resolve import hoisting order issues
+dotenv.config();
 
 let firebaseApp: admin.app.App;
 let isDevMock = false;

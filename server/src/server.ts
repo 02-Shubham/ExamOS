@@ -1,13 +1,15 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+
+// Load environment variables before any other module imports
+dotenv.config();
+
 import authRoutes from "./routes/auth";
 import subjectRoutes from "./routes/subjects";
 import chapterRoutes from "./routes/chapters";
 import sprintRoutes from "./routes/sprints";
 import dashboardRoutes from "./routes/dashboard";
-
-dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
