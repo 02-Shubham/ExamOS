@@ -1,6 +1,6 @@
 import { Router, Response } from "express";
 import { authMiddleware, AuthenticatedRequest } from "../middleware/auth";
-import { prisma } from "../config/db";
+import { db } from "../config/db";
 
 const router = Router();
 
@@ -11,21 +11,28 @@ router.get("/", authMiddleware, async (req: AuthenticatedRequest, res: Response)
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
     // 1. Get User profile
-    const user = await prisma.user.findUnique({
-      where: { id: userId }
-    });
-
-    if (!user) {
+    const userDoc = await db.collection("users").doc(userId).get();
+    if (!userDoc.exists) {
       return res.status(404).json({ error: "User not found" });
     }
 
-    // 2. Fetch all subjects and chapters
-    const subjects = await prisma.subject.findMany({
-      where: { userId },
-      include: { chapters: true }
-    });
+    // 2. Fetch all subjects for user
+    const subjectsSnap = await db.collection("subjects")
+      .where("userId", "==", userId)
+      .get();
+    const subjectsList = subjectsSnap.docs.map(doc => doc.data());
 
-    const allChapters = subjects.flatMap(s => s.chapters);
+    // Fetch all chapters under user's subjects
+    const allChapters: any[] = [];
+    for (const sub of subjectsList) {
+      const chaptersSnap = await db.collection("chapters")
+        .where("subjectId", "==", sub.id)
+        .get();
+      chaptersSnap.docs.forEach(doc => {
+        allChapters.push(doc.data());
+      });
+    }
+
     const totalChapters = allChapters.length;
     const completedChapters = allChapters.filter(c => c.status === "COMPLETED").length;
     
@@ -33,25 +40,31 @@ router.get("/", authMiddleware, async (req: AuthenticatedRequest, res: Response)
     const overallProgress = totalChapters > 0 ? Math.round((completedChapters / totalChapters) * 100) : 0;
 
     // 3. Active Sprint details
-    const activeSprint = await prisma.sprint.findFirst({
-      where: { userId, status: "ACTIVE" },
-      include: {
-        chapters: {
-          include: { subject: true }
-        }
-      }
-    });
+    const activeSprintsSnap = await db.collection("sprints")
+      .where("userId", "==", userId)
+      .where("status", "==", "ACTIVE")
+      .limit(1)
+      .get();
 
+    let activeSprintData: any = null;
     let sprintProgress = 0;
     let sprintTotalHours = 0;
     let sprintCompletedHours = 0;
 
-    if (activeSprint) {
-      const sprintChaptersCount = activeSprint.chapters.length;
-      const sprintCompletedCount = activeSprint.chapters.filter(c => c.status === "COMPLETED").length;
+    if (!activeSprintsSnap.empty) {
+      activeSprintData = activeSprintsSnap.docs[0].data();
+
+      // Fetch chapters assigned to this sprint
+      const sprintChaptersSnap = await db.collection("chapters")
+        .where("sprintId", "==", activeSprintData.id)
+        .get();
+
+      const sprintChapters = sprintChaptersSnap.docs.map(doc => doc.data());
+      const sprintChaptersCount = sprintChapters.length;
+      const sprintCompletedCount = sprintChapters.filter(c => c.status === "COMPLETED").length;
       sprintProgress = sprintChaptersCount > 0 ? Math.round((sprintCompletedCount / sprintChaptersCount) * 100) : 0;
 
-      activeSprint.chapters.forEach(c => {
+      sprintChapters.forEach(c => {
         sprintTotalHours += c.estimatedHours;
         if (c.status === "COMPLETED") {
           sprintCompletedHours += c.estimatedHours;
@@ -76,26 +89,33 @@ router.get("/", authMiddleware, async (req: AuthenticatedRequest, res: Response)
     const upcomingChapters = allChapters
       .filter(c => c.status === "TODO" || c.status === "IN_PROGRESS")
       .sort((a, b) => {
-        // Status ordering: IN_PROGRESS first
         if (a.status === "IN_PROGRESS" && b.status !== "IN_PROGRESS") return -1;
         if (a.status !== "IN_PROGRESS" && b.status === "IN_PROGRESS") return 1;
 
-        // Priority ordering: HIGH -> MEDIUM -> LOW
         const priorityWeight = { HIGH: 3, MEDIUM: 2, LOW: 1 } as any;
         return (priorityWeight[b.priority] || 0) - (priorityWeight[a.priority] || 0);
       })
-      .slice(0, 5); // top 5
+      .slice(0, 5)
+      .map(c => ({
+        id: c.id,
+        title: c.title,
+        status: c.status,
+        priority: c.priority,
+        difficulty: c.difficulty,
+        subjectName: subjectsList.find(s => s.id === c.subjectId)?.name || ""
+      }));
 
     // 7. Recent activity log
-    const recentActivities = await prisma.activity.findMany({
-      where: { userId },
-      orderBy: { createdAt: "desc" },
-      take: 6
-    });
+    const activitiesSnap = await db.collection("activities")
+      .where("userId", "==", userId)
+      .get();
+    
+    const recentActivities = activitiesSnap.docs
+      .map(doc => doc.data())
+      .sort((a: any, b: any) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+      .slice(0, 6);
 
     // 8. Weekly Study Hours Graph Data
-    // We mock/derive weekly study hours from completed chapters + some distribution
-    // Let's create an array of last 7 days of study hours (using estimated hours of chapters completed on those days or defaults)
     const daysOfWeek = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const today = new Date();
     const weeklyData = [];
@@ -112,10 +132,7 @@ router.get("/", authMiddleware, async (req: AuthenticatedRequest, res: Response)
         return compDate.toDateString() === d.toDateString();
       });
 
-      // Sum estimated hours completed today (or return some mock base if 0, so the chart looks alive)
       const hours = completedOnDay.reduce((sum, c) => sum + c.estimatedHours, 0);
-      
-      // If 0, we can add a tiny base value for demonstration of active study streaks, e.g., 0.5 - 2 hours of self study
       const selfStudyEstimate = hours > 0 ? hours : (i % 2 === 0 ? 2.5 : 1.5); 
 
       weeklyData.push({
@@ -129,29 +146,22 @@ router.get("/", authMiddleware, async (req: AuthenticatedRequest, res: Response)
       totalChapters,
       completedChapters,
       backlogCount: backlogChapters.length,
-      activeSprint: activeSprint ? {
-        id: activeSprint.id,
-        name: activeSprint.name,
-        goal: activeSprint.goal,
+      activeSprint: activeSprintData ? {
+        id: activeSprintData.id,
+        name: activeSprintData.name,
+        goal: activeSprintData.goal,
         progress: sprintProgress,
         totalHours: sprintTotalHours,
         completedHours: sprintCompletedHours,
-        startDate: activeSprint.startDate,
-        endDate: activeSprint.endDate
+        startDate: activeSprintData.startDate,
+        endDate: activeSprintData.endDate
       } : null,
       studyHours: {
         total: totalEstimatedHours,
         completed: totalCompletedHours,
         remaining: totalEstimatedHours - totalCompletedHours
       },
-      upcomingChapters: upcomingChapters.map(c => ({
-        id: c.id,
-        title: c.title,
-        status: c.status,
-        priority: c.priority,
-        difficulty: c.difficulty,
-        subjectName: subjects.find(s => s.id === c.subjectId)?.name || ""
-      })),
+      upcomingChapters,
       recentActivities,
       weeklyData
     });

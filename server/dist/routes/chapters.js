@@ -1,8 +1,42 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const auth_1 = require("../middleware/auth");
 const db_1 = require("../config/db");
+const crypto = __importStar(require("crypto"));
 const router = (0, express_1.Router)();
 // POST /api/chapters - Create a new chapter under a subject
 router.post("/", auth_1.authMiddleware, async (req, res) => {
@@ -15,30 +49,33 @@ router.post("/", auth_1.authMiddleware, async (req, res) => {
             return res.status(400).json({ error: "Chapter title and subjectId are required" });
         }
         // Verify subject belongs to user
-        const subject = await db_1.prisma.subject.findFirst({
-            where: { id: subjectId, userId }
-        });
-        if (!subject) {
-            return res.status(403).json({ error: "Invalid subject ID" });
+        const subjectDoc = await db_1.db.collection("subjects").doc(subjectId).get();
+        if (!subjectDoc.exists || subjectDoc.data()?.userId !== userId) {
+            return res.status(403).json({ error: "Invalid subject ID or unauthorized access" });
         }
-        const chapter = await db_1.prisma.chapter.create({
-            data: {
-                title,
-                estimatedHours: estimatedHours ? parseFloat(estimatedHours) : 0,
-                difficulty: difficulty || "MEDIUM",
-                priority: priority || "MEDIUM",
-                status: "BACKLOG",
-                subjectId,
-                sprintId: sprintId || null,
-                checklist: JSON.stringify([
-                    { text: "Theory Concept", checked: false },
-                    { text: "Detailed Notes", checked: false },
-                    { text: "Practice Questions", checked: false },
-                    { text: "Revision", checked: false }
-                ])
-            }
-        });
-        return res.status(201).json({ chapter });
+        const chapterId = crypto.randomUUID();
+        const newChapter = {
+            id: chapterId,
+            title,
+            estimatedHours: estimatedHours ? parseFloat(estimatedHours) : 0,
+            difficulty: difficulty || "MEDIUM",
+            priority: priority || "MEDIUM",
+            status: "BACKLOG",
+            subjectId,
+            sprintId: sprintId || null,
+            notes: "",
+            resources: "[]",
+            checklist: JSON.stringify([
+                { text: "Theory Concept", checked: false },
+                { text: "Detailed Notes", checked: false },
+                { text: "Practice Questions", checked: false },
+                { text: "Revision", checked: false }
+            ]),
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+        };
+        await db_1.db.collection("chapters").doc(chapterId).set(newChapter);
+        return res.status(201).json({ chapter: newChapter });
     }
     catch (error) {
         console.error("Create chapter error:", error);
@@ -52,16 +89,29 @@ router.get("/:id", auth_1.authMiddleware, async (req, res) => {
         if (!userId)
             return res.status(401).json({ error: "Unauthorized" });
         const { id } = req.params;
-        const chapter = await db_1.prisma.chapter.findUnique({
-            where: { id },
-            include: {
-                subject: true,
-                sprint: true
-            }
-        });
-        if (!chapter || chapter.subject.userId !== userId) {
+        const chapterDoc = await db_1.db.collection("chapters").doc(id).get();
+        if (!chapterDoc.exists) {
             return res.status(404).json({ error: "Chapter not found" });
         }
+        const chapterData = chapterDoc.data();
+        // Verify subject belongs to user
+        const subjectDoc = await db_1.db.collection("subjects").doc(chapterData?.subjectId).get();
+        if (!subjectDoc.exists || subjectDoc.data()?.userId !== userId) {
+            return res.status(404).json({ error: "Chapter not found" });
+        }
+        // Fetch sprint details if assigned
+        let sprintData = null;
+        if (chapterData?.sprintId) {
+            const sprintDoc = await db_1.db.collection("sprints").doc(chapterData.sprintId).get();
+            if (sprintDoc.exists) {
+                sprintData = sprintDoc.data();
+            }
+        }
+        const chapter = {
+            ...chapterData,
+            subject: subjectDoc.data(),
+            sprint: sprintData
+        };
         return res.status(200).json({ chapter });
     }
     catch (error) {
@@ -77,11 +127,15 @@ router.patch("/:id", auth_1.authMiddleware, async (req, res) => {
             return res.status(401).json({ error: "Unauthorized" });
         const { id } = req.params;
         const updates = req.body;
-        const chapter = await db_1.prisma.chapter.findUnique({
-            where: { id },
-            include: { subject: true }
-        });
-        if (!chapter || chapter.subject.userId !== userId) {
+        const chapterDocRef = db_1.db.collection("chapters").doc(id);
+        const chapterDoc = await chapterDocRef.get();
+        if (!chapterDoc.exists) {
+            return res.status(404).json({ error: "Chapter not found" });
+        }
+        const chapterData = chapterDoc.data() || {};
+        // Verify subject belongs to user
+        const subjectDoc = await db_1.db.collection("subjects").doc(chapterData.subjectId).get();
+        if (!subjectDoc.exists || subjectDoc.data()?.userId !== userId) {
             return res.status(404).json({ error: "Chapter not found" });
         }
         // Prepare update data
@@ -112,25 +166,36 @@ router.patch("/:id", auth_1.authMiddleware, async (req, res) => {
         if (updates.resources && typeof updates.resources !== "string") {
             dataToUpdate.resources = JSON.stringify(updates.resources);
         }
-        const updatedChapter = await db_1.prisma.chapter.update({
-            where: { id },
-            data: dataToUpdate,
-            include: {
-                subject: true,
-                sprint: true
-            }
-        });
+        dataToUpdate.updatedAt = new Date().toISOString();
+        const mergedData = {
+            ...chapterData,
+            ...dataToUpdate
+        };
+        await chapterDocRef.set(mergedData, { merge: true });
         // Check if status changed to COMPLETED to log activity
-        if (dataToUpdate.status === "COMPLETED" && chapter.status !== "COMPLETED") {
-            await db_1.prisma.activity.create({
-                data: {
-                    userId,
-                    type: "CHAPTER_COMPLETE",
-                    description: `Completed chapter: ${chapter.title} in ${chapter.subject.name}`
-                }
+        if (dataToUpdate.status === "COMPLETED" && chapterData.status !== "COMPLETED") {
+            const activityId = crypto.randomUUID();
+            await db_1.db.collection("activities").doc(activityId).set({
+                id: activityId,
+                userId,
+                type: "CHAPTER_COMPLETE",
+                description: `Completed chapter: ${chapterData.title} in ${subjectDoc.data()?.name}`,
+                createdAt: new Date().toISOString()
             });
         }
-        return res.status(200).json({ chapter: updatedChapter });
+        // Prepare final returning format
+        let sprintData = null;
+        if (mergedData.sprintId) {
+            const sprintDoc = await db_1.db.collection("sprints").doc(mergedData.sprintId).get();
+            if (sprintDoc.exists)
+                sprintData = sprintDoc.data();
+        }
+        const chapter = {
+            ...mergedData,
+            subject: subjectDoc.data(),
+            sprint: sprintData
+        };
+        return res.status(200).json({ chapter });
     }
     catch (error) {
         console.error("Update chapter error:", error);
@@ -144,16 +209,18 @@ router.delete("/:id", auth_1.authMiddleware, async (req, res) => {
         if (!userId)
             return res.status(401).json({ error: "Unauthorized" });
         const { id } = req.params;
-        const chapter = await db_1.prisma.chapter.findUnique({
-            where: { id },
-            include: { subject: true }
-        });
-        if (!chapter || chapter.subject.userId !== userId) {
+        const chapterDocRef = db_1.db.collection("chapters").doc(id);
+        const chapterDoc = await chapterDocRef.get();
+        if (!chapterDoc.exists) {
             return res.status(404).json({ error: "Chapter not found" });
         }
-        await db_1.prisma.chapter.delete({
-            where: { id }
-        });
+        const chapterData = chapterDoc.data();
+        // Verify subject belongs to user
+        const subjectDoc = await db_1.db.collection("subjects").doc(chapterData?.subjectId).get();
+        if (!subjectDoc.exists || subjectDoc.data()?.userId !== userId) {
+            return res.status(404).json({ error: "Chapter not found" });
+        }
+        await chapterDocRef.delete();
         return res.status(200).json({ message: "Chapter deleted successfully" });
     }
     catch (error) {

@@ -1,26 +1,46 @@
 import { Router, Response } from "express";
 import { authMiddleware, AuthenticatedRequest } from "../middleware/auth";
-import { prisma } from "../config/db";
+import { db } from "../config/db";
+import * as crypto from "crypto";
 
 const router = Router();
 
-// GET /api/sprints - Get all sprints for user
+// GET /api/sprints - Get all sprints for user with their chapters
 router.get("/", authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
-    const sprints = await prisma.sprint.findMany({
-      where: { userId },
-      include: {
-        chapters: {
-          include: {
-            subject: true
-          }
-        }
-      },
-      orderBy: { startDate: "desc" }
-    });
+    const sprintsSnap = await db.collection("sprints")
+      .where("userId", "==", userId)
+      .get();
+
+    const sprints = [];
+
+    for (const doc of sprintsSnap.docs) {
+      const sprintData = doc.data();
+      
+      // Fetch chapters assigned to this sprint
+      const chaptersSnap = await db.collection("chapters")
+        .where("sprintId", "==", sprintData.id)
+        .get();
+
+      const chapters = [];
+      for (const chDoc of chaptersSnap.docs) {
+        const chData = chDoc.data();
+        
+        // Fetch subject details for chapter
+        const subjectDoc = await db.collection("subjects").doc(chData.subjectId).get();
+        chData.subject = subjectDoc.exists ? subjectDoc.data() : null;
+        chapters.push(chData);
+      }
+
+      sprintData.chapters = chapters;
+      sprints.push(sprintData);
+    }
+
+    // Sort sprints by startDate desc
+    sprints.sort((a, b) => new Date(b.startDate || 0).getTime() - new Date(a.startDate || 0).getTime());
 
     return res.status(200).json({ sprints });
   } catch (error) {
@@ -40,32 +60,39 @@ router.post("/", authMiddleware, async (req: AuthenticatedRequest, res: Response
       return res.status(400).json({ error: "Name, startDate, and endDate are required" });
     }
 
-    // Check if there is already an active sprint, if so, new sprint defaults to PLANNING
-    const activeSprint = await prisma.sprint.findFirst({
-      where: { userId, status: "ACTIVE" }
-    });
+    // Check if there is already an active sprint
+    const activeSprintsSnap = await db.collection("sprints")
+      .where("userId", "==", userId)
+      .where("status", "==", "ACTIVE")
+      .limit(1)
+      .get();
 
-    const sprint = await prisma.sprint.create({
-      data: {
-        name,
-        startDate: new Date(startDate),
-        endDate: new Date(endDate),
-        goal: goal || "",
-        status: activeSprint ? "PLANNING" : "ACTIVE", // Auto-activate if no active sprint
-        userId
-      }
-    });
+    const sprintId = crypto.randomUUID();
+    const newSprint = {
+      id: sprintId,
+      name,
+      startDate: new Date(startDate).toISOString(),
+      endDate: new Date(endDate).toISOString(),
+      goal: goal || "",
+      status: activeSprintsSnap.empty ? "ACTIVE" : "PLANNING",
+      userId,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    await db.collection("sprints").doc(sprintId).set(newSprint);
 
     // Log Activity
-    await prisma.activity.create({
-      data: {
-        userId,
-        type: "SPRINT_CREATE",
-        description: `Created sprint: ${name}`
-      }
+    const activityId = crypto.randomUUID();
+    await db.collection("activities").doc(activityId).set({
+      id: activityId,
+      userId,
+      type: "SPRINT_CREATE",
+      description: `Created sprint: ${name}`,
+      createdAt: new Date().toISOString()
     });
 
-    return res.status(201).json({ sprint });
+    return res.status(201).json({ sprint: newSprint });
   } catch (error) {
     console.error("Create sprint error:", error);
     return res.status(500).json({ error: "Internal Server Error" });
@@ -81,74 +108,101 @@ router.patch("/:id", authMiddleware, async (req: AuthenticatedRequest, res: Resp
     const { id } = req.params;
     const { name, startDate, endDate, goal, status } = req.body;
 
-    const sprint = await prisma.sprint.findFirst({
-      where: { id, userId }
-    });
+    const sprintDocRef = db.collection("sprints").doc(id);
+    const sprintDoc = await sprintDocRef.get();
 
-    if (!sprint) {
+    if (!sprintDoc.exists || sprintDoc.data()?.userId !== userId) {
       return res.status(404).json({ error: "Sprint not found" });
     }
 
+    const sprintData = sprintDoc.data() || {};
+
     // If active status is requested, set other active sprints to PLANNING
     if (status === "ACTIVE") {
-      await prisma.sprint.updateMany({
-        where: { userId, status: "ACTIVE" },
-        data: { status: "PLANNING" }
+      const activeSprintsSnap = await db.collection("sprints")
+        .where("userId", "==", userId)
+        .where("status", "==", "ACTIVE")
+        .get();
+
+      const batch = db.batch();
+      activeSprintsSnap.docs.forEach(doc => {
+        if (doc.id !== id) {
+          batch.set(doc.ref, { status: "PLANNING", updatedAt: new Date().toISOString() }, { merge: true });
+        }
       });
+      await batch.commit();
     }
 
-    const updatedSprint = await prisma.sprint.update({
-      where: { id },
-      data: {
-        name: name !== undefined ? name : sprint.name,
-        startDate: startDate !== undefined ? new Date(startDate) : sprint.startDate,
-        endDate: endDate !== undefined ? new Date(endDate) : sprint.endDate,
-        goal: goal !== undefined ? goal : sprint.goal,
-        status: status !== undefined ? status : sprint.status
-      },
-      include: {
-        chapters: {
-          include: {
-            subject: true
-          }
-        }
-      }
-    });
+    const updatedSprintData = {
+      ...sprintData,
+      name: name !== undefined ? name : sprintData.name,
+      startDate: startDate !== undefined ? new Date(startDate).toISOString() : sprintData.startDate,
+      endDate: endDate !== undefined ? new Date(endDate).toISOString() : sprintData.endDate,
+      goal: goal !== undefined ? goal : sprintData.goal,
+      status: status !== undefined ? status : sprintData.status,
+      updatedAt: new Date().toISOString()
+    };
+
+    await sprintDocRef.set(updatedSprintData, { merge: true });
 
     // Log Activity on start or completion
-    if (status === "ACTIVE" && sprint.status !== "ACTIVE") {
-      await prisma.activity.create({
-        data: {
-          userId,
-          type: "SPRINT_START",
-          description: `Started sprint: ${sprint.name}`
-        }
+    if (status === "ACTIVE" && sprintData.status !== "ACTIVE") {
+      const activityId = crypto.randomUUID();
+      await db.collection("activities").doc(activityId).set({
+        id: activityId,
+        userId,
+        type: "SPRINT_START",
+        description: `Started sprint: ${sprintData.name}`,
+        createdAt: new Date().toISOString()
       });
-    } else if (status === "COMPLETED" && sprint.status !== "COMPLETED") {
-      // Auto move all non-completed chapters of this sprint back to Backlog/Todo (or leave sprint assignment but status remains same)
-      // Standard behavior: they go to backlog if not completed
-      await prisma.chapter.updateMany({
-        where: { sprintId: id, NOT: { status: "COMPLETED" } },
-        data: { sprintId: null }
-      });
+    } else if (status === "COMPLETED" && sprintData.status !== "COMPLETED") {
+      // Auto move all non-completed chapters of this sprint back to Backlog (sprintId = null)
+      const chaptersSnap = await db.collection("chapters")
+        .where("sprintId", "==", id)
+        .get();
 
-      await prisma.activity.create({
-        data: {
-          userId,
-          type: "SPRINT_COMPLETE",
-          description: `Completed sprint: ${sprint.name}`
+      const batch = db.batch();
+      chaptersSnap.docs.forEach(doc => {
+        const ch = doc.data();
+        if (ch.status !== "COMPLETED") {
+          batch.set(doc.ref, { sprintId: null, updatedAt: new Date().toISOString() }, { merge: true });
         }
+      });
+      await batch.commit();
+
+      const activityId = crypto.randomUUID();
+      await db.collection("activities").doc(activityId).set({
+        id: activityId,
+        userId,
+        type: "SPRINT_COMPLETE",
+        description: `Completed sprint: ${sprintData.name}`,
+        createdAt: new Date().toISOString()
       });
     }
 
-    return res.status(200).json({ sprint: updatedSprint });
+    // Fetch chapters for returning sprint
+    const chaptersSnap = await db.collection("chapters").where("sprintId", "==", id).get();
+    const finalChapters = [];
+    for (const chDoc of chaptersSnap.docs) {
+      const chData = chDoc.data();
+      const subjectDoc = await db.collection("subjects").doc(chData.subjectId).get();
+      chData.subject = subjectDoc.exists ? subjectDoc.data() : null;
+      finalChapters.push(chData);
+    }
+
+    const sprint = {
+      ...updatedSprintData,
+      chapters: finalChapters
+    };
+
+    return res.status(200).json({ sprint });
   } catch (error) {
     console.error("Update sprint error:", error);
     return res.status(500).json({ error: "Internal Server Error" });
   }
 });
 
-// POST /api/sprints/:id/chapters - Add chapters to a sprint (or remove by setting sprintId to null)
+// POST /api/sprints/:id/chapters - Add chapters to a sprint
 router.post("/:id/chapters", authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id;
@@ -164,25 +218,27 @@ router.post("/:id/chapters", authMiddleware, async (req: AuthenticatedRequest, r
     const actualSprintId = id === "backlog" ? null : id;
 
     if (actualSprintId) {
-      const sprint = await prisma.sprint.findFirst({
-        where: { id: actualSprintId, userId }
-      });
-      if (!sprint) {
+      const sprintDoc = await db.collection("sprints").doc(actualSprintId).get();
+      if (!sprintDoc.exists || sprintDoc.data()?.userId !== userId) {
         return res.status(404).json({ error: "Sprint not found" });
       }
     }
 
-    // Update chapters
-    await prisma.chapter.updateMany({
-      where: {
-        id: { in: chapterIds },
-        subject: { userId } // security verification
-      },
-      data: {
-        sprintId: actualSprintId,
-        // If moving to active sprint, ensure the status isn't COMPLETED unless already completed. If moving from backlog, keep status.
+    // Update chapters in a Firestore batch
+    const batch = db.batch();
+    for (const chId of chapterIds) {
+      const chDocRef = db.collection("chapters").doc(chId);
+      const chDoc = await chDocRef.get();
+      
+      if (chDoc.exists) {
+        // Double check security
+        const subjectDoc = await db.collection("subjects").doc(chDoc.data()?.subjectId).get();
+        if (subjectDoc.exists && subjectDoc.data()?.userId === userId) {
+          batch.set(chDocRef, { sprintId: actualSprintId, updatedAt: new Date().toISOString() }, { merge: true });
+        }
       }
-    });
+    }
+    await batch.commit();
 
     return res.status(200).json({ message: "Chapters updated successfully" });
   } catch (error) {
@@ -199,17 +255,22 @@ router.delete("/:id", authMiddleware, async (req: AuthenticatedRequest, res: Res
 
     const { id } = req.params;
 
-    const sprint = await prisma.sprint.findFirst({
-      where: { id, userId }
-    });
+    const sprintDocRef = db.collection("sprints").doc(id);
+    const sprintDoc = await sprintDocRef.get();
 
-    if (!sprint) {
+    if (!sprintDoc.exists || sprintDoc.data()?.userId !== userId) {
       return res.status(404).json({ error: "Sprint not found" });
     }
 
-    await prisma.sprint.delete({
-      where: { id }
+    await sprintDocRef.delete();
+
+    // Set chapters of this sprint to backlog (sprintId = null)
+    const chaptersSnap = await db.collection("chapters").where("sprintId", "==", id).get();
+    const batch = db.batch();
+    chaptersSnap.docs.forEach(doc => {
+      batch.set(doc.ref, { sprintId: null, updatedAt: new Date().toISOString() }, { merge: true });
     });
+    await batch.commit();
 
     return res.status(200).json({ message: "Sprint deleted successfully" });
   } catch (error) {

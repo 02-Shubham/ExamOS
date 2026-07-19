@@ -1,6 +1,7 @@
-import { PrismaClient } from "@prisma/client";
+import { firebaseApp } from "./firebase";
+import { getFirestore } from "firebase-admin/firestore";
 
-const prisma = new PrismaClient();
+const db = getFirestore(firebaseApp);
 
-export { prisma };
-export default prisma;
+export { db };
+export default db;
