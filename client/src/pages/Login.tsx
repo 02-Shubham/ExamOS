@@ -1,9 +1,11 @@
 import React, { useState } from "react";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { Sparkles, ArrowRight, Loader2 } from "lucide-react";
 
 export const Login: React.FC = () => {
   const { login, register, updateExamType } = useAuth();
+  const toast = useToast();
   const [isRegister, setIsRegister] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -24,17 +26,22 @@ export const Login: React.FC = () => {
       if (isRegister) {
         if (!name) {
           setError("Name is required");
+          toast.error("Name is required");
           setLoading(false);
           return;
         }
         await register(email, password, name);
+        toast.success("Account created! Please select your target exam.");
         setShowExamSelect(true);
       } else {
         await login(email, password);
+        toast.success("Logged in successfully!");
       }
     } catch (err: any) {
       console.error(err);
-      setError(err.message || "Authentication failed. Check your credentials.");
+      const errMsg = err.message || "Authentication failed. Check your credentials.";
+      setError(errMsg);
+      toast.error(errMsg);
     } finally {
       setLoading(false);
     }
@@ -45,8 +52,11 @@ export const Login: React.FC = () => {
     setLoading(true);
     try {
       await updateExamType(selectedExam);
+      toast.success(`Targeting ${selectedExam}. Syllabus imported!`);
     } catch (err: any) {
-      setError(err.message || "Failed to save exam selection");
+      const errMsg = err.message || "Failed to save exam selection";
+      setError(errMsg);
+      toast.error(errMsg);
     } finally {
       setLoading(false);
     }

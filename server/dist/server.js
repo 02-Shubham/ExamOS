@@ -6,12 +6,13 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = __importDefault(require("express"));
 const cors_1 = __importDefault(require("cors"));
 const dotenv_1 = __importDefault(require("dotenv"));
+// Load environment variables before any other module imports
+dotenv_1.default.config();
 const auth_1 = __importDefault(require("./routes/auth"));
 const subjects_1 = __importDefault(require("./routes/subjects"));
 const chapters_1 = __importDefault(require("./routes/chapters"));
 const sprints_1 = __importDefault(require("./routes/sprints"));
 const dashboard_1 = __importDefault(require("./routes/dashboard"));
-dotenv_1.default.config();
 const app = (0, express_1.default)();
 const PORT = process.env.PORT || 5000;
 // Enable CORS

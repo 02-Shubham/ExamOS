@@ -14,6 +14,8 @@ import Planner from "./pages/Planner";
 import Profile from "./pages/Profile";
 import Login from "./pages/Login";
 
+import ToastProvider from "./context/ToastContext";
+
 const queryClient = new QueryClient();
 
 // Layout wrapper for authenticated dashboard pages
@@ -37,9 +39,11 @@ const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   );
 };
 
+import OnboardingExamSelect from "./components/OnboardingExamSelect";
+
 // Route wrapper to check authentication
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, loading } = useAuth();
+  const { currentUser, dbUser, loading } = useAuth();
 
   if (loading) {
     return (
@@ -52,6 +56,15 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
   if (!currentUser) {
     return <Navigate to="/login" replace />;
+  }
+
+  // If user is authenticated but has not selected an exam template yet, redirect to onboarding
+  if (dbUser && !dbUser.examType) {
+    return (
+      <div className="flex h-screen w-screen bg-[#0F172A] text-[#F8FAFC]">
+        <OnboardingExamSelect />
+      </div>
+    );
   }
 
   return <AppLayout>{children}</AppLayout>;
@@ -131,7 +144,9 @@ export const App: React.FC = () => {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
-        <MainApp />
+        <ToastProvider>
+          <MainApp />
+        </ToastProvider>
       </AuthProvider>
     </QueryClientProvider>
   );
